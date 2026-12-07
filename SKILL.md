@@ -233,6 +233,8 @@ app_secret=xxxx
 
 `assets` 从正文读取时已获取的文档块中提取。每项包含 `type`（`image`、`file`、`excel`、`sheet`、`bitable` 或 `whiteboard`）、`blockId`、`blockIndex`（从 1 开始的文档块顺序）和 `sectionPath`（标题路径）。文件名可见时附带 `name`，按 `.xlsx` 或 `.xls` 后缀识别 Excel。空数组表示未识别到这些块。需要读取内容时按上文使用 `read-asset`。
 
+`markdown` 会在正文与原生表格中保留飞书文字颜色（`[字色:...]...[/字色]`）、文字高亮底色（`[底色:...]...[/底色]`）和删除线（`~~...~~`）；标题与代码块保持纯文本。飞书 Docx Open API 不返回表格单元格整格填充底色，仅保留文字级样式。
+
 **清空（clear）**：
 ```json
 {

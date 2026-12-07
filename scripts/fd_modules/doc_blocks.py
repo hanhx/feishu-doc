@@ -4,6 +4,34 @@ import re
 
 MERMAID_COMPONENT_TYPE_ID = "blk_631fefbbae02400430b8f9f4"
 
+FONT_COLOR_NAMES = {
+    1: "红",
+    2: "橙",
+    3: "黄",
+    4: "绿",
+    5: "蓝",
+    6: "紫",
+    7: "灰",
+}
+
+BACKGROUND_COLOR_NAMES = {
+    1: "浅红",
+    2: "浅橙",
+    3: "浅黄",
+    4: "浅绿",
+    5: "浅蓝",
+    6: "浅紫",
+    7: "中灰",
+    8: "深红",
+    9: "深橙",
+    10: "深黄",
+    11: "深绿",
+    12: "深蓝",
+    13: "深紫",
+    14: "深灰",
+    15: "浅灰",
+}
+
 
 def extract_text(elements):
     if not elements:
@@ -24,6 +52,94 @@ def extract_block_text(block):
         if isinstance(block[key], dict) and "elements" in block[key]:
             return extract_text(block[key].get("elements", []))
     return ""
+
+
+def _style_key(style):
+    if not isinstance(style, dict):
+        return (None, None, False)
+    raw_tc = style.get("text_color")
+    text_color = raw_tc if isinstance(raw_tc, int) and not isinstance(raw_tc, bool) and raw_tc > 0 else None
+    raw_bg = style.get("background_color")
+    bg_color = raw_bg if isinstance(raw_bg, int) and not isinstance(raw_bg, bool) and raw_bg > 0 else None
+    strikethrough = bool(style.get("strikethrough", False))
+    return (text_color, bg_color, strikethrough)
+
+
+def _format_styled_segment(text, style_tuple):
+    text_color, bg_color, strikethrough = style_tuple
+    if not text or not text.strip() or (text_color is None and bg_color is None and not strikethrough):
+        return text
+    stripped = text.strip()
+    start = text.find(stripped)
+    lead = text[:start]
+    trail = text[start + len(stripped):]
+    formatted = stripped
+    if text_color is not None:
+        color_name = FONT_COLOR_NAMES.get(text_color, f"颜色{text_color}")
+        formatted = f"[字色:{color_name}]{formatted}[/字色]"
+    if bg_color is not None:
+        bg_name = BACKGROUND_COLOR_NAMES.get(bg_color, f"颜色{bg_color}")
+        formatted = f"[底色:{bg_name}]{formatted}[/底色]"
+    if strikethrough:
+        formatted = f"~~{formatted}~~"
+    return f"{lead}{formatted}{trail}"
+
+
+def extract_styled_text(elements):
+    if not elements:
+        return ""
+    segments = []
+    for el in elements:
+        if not isinstance(el, dict):
+            continue
+        tr = el.get("text_run") or {}
+        tr_content = tr.get("content", "")
+        if tr_content:
+            sk = _style_key(tr.get("text_element_style"))
+            if segments and segments[-1][0] == sk:
+                segments[-1] = (sk, segments[-1][1] + tr_content)
+            else:
+                segments.append((sk, tr_content))
+        mr = el.get("mention_user") or el.get("mention_doc") or {}
+        if mr:
+            mr_content = mr.get("content", "")
+            if mr_content:
+                sk = _style_key(mr.get("text_element_style"))
+                if segments and segments[-1][0] == sk:
+                    segments[-1] = (sk, segments[-1][1] + mr_content)
+                else:
+                    segments.append((sk, mr_content))
+    return "".join(_format_styled_segment(text, sk) for sk, text in segments)
+
+
+def extract_block_styled_text(block):
+    for key in block:
+        if isinstance(block[key], dict) and "elements" in block[key]:
+            return extract_styled_text(block[key].get("elements", []))
+    return ""
+
+
+def get_block_styled_text_by_id(block_id, block_map, visited=None):
+    if visited is None:
+        visited = set()
+    if not block_id or block_id in visited:
+        return ""
+    visited.add(block_id)
+
+    block = block_map.get(block_id, {})
+    if not block:
+        return ""
+
+    text = extract_block_styled_text(block).strip()
+    if text:
+        return text
+
+    child_texts = []
+    for child_id in block.get("children", []) or []:
+        child_text = get_block_styled_text_by_id(child_id, block_map, visited)
+        if child_text:
+            child_texts.append(child_text)
+    return "\n".join(child_texts)
 
 
 def get_block_text_by_id(block_id, block_map, visited=None):
@@ -82,7 +198,7 @@ def table_block_to_md(block, block_map):
     for idx in range(total_cells):
         r = idx // col_size
         c = idx % col_size
-        text = get_block_text_by_id(cell_ids[idx], block_map).strip()
+        text = get_block_styled_text_by_id(cell_ids[idx], block_map).strip()
         text = text.replace("\n", "<br>").replace("|", "\\|")
         matrix[r][c] = text
 
@@ -106,13 +222,13 @@ def callout_block_to_md(block, block_map):
     children = block.get("children", []) or []
     if children:
         for child_id in children:
-            child_text = get_block_text_by_id(child_id, block_map).strip()
+            child_text = get_block_styled_text_by_id(child_id, block_map).strip()
             if child_text:
                 texts.append(child_text)
     else:
         callout = block.get("callout", {})
         if isinstance(callout, dict) and callout.get("elements"):
-            direct = extract_text(callout.get("elements", [])).strip()
+            direct = extract_styled_text(callout.get("elements", [])).strip()
             if direct:
                 texts.append(direct)
 
@@ -129,15 +245,15 @@ def block_to_md(block, block_map=None):
         page = block.get("page", {})
         return "# " + extract_text(page.get("elements", []))
     elif btype == 2:
-        return extract_text(block.get("text", {}).get("elements", []))
+        return extract_styled_text(block.get("text", {}).get("elements", []))
     elif btype in range(3, 12):
         level = btype - 2
         key = f"heading{level}"
         return "#" * level + " " + extract_text(block.get(key, {}).get("elements", []))
     elif btype == 12:
-        return "- " + extract_text(block.get("bullet", {}).get("elements", []))
+        return "- " + extract_styled_text(block.get("bullet", {}).get("elements", []))
     elif btype == 13:
-        return "1. " + extract_text(block.get("ordered", {}).get("elements", []))
+        return "1. " + extract_styled_text(block.get("ordered", {}).get("elements", []))
     elif btype == 14:
         code = block.get("code", {})
         lang_map = {
@@ -157,11 +273,11 @@ def block_to_md(block, block_map=None):
         lang = lang_map.get(code.get("style", {}).get("language", 0), "")
         return f"```{lang}\n{extract_text(code.get('elements', []))}\n```"
     elif btype == 15:
-        return "> " + extract_text(block.get("quote_container", block.get("quote", {})).get("elements", []))
+        return "> " + extract_styled_text(block.get("quote_container", block.get("quote", {})).get("elements", []))
     elif btype == 17:
         todo = block.get("todo", {})
         done = todo.get("style", {}).get("done", False)
-        return f"- [{'x' if done else ' '}] " + extract_text(todo.get("elements", []))
+        return f"- [{'x' if done else ' '}] " + extract_styled_text(todo.get("elements", []))
     elif btype == 23:
         return "---" if "divider" in block else "[文件]"
     elif btype == 22:
@@ -193,7 +309,7 @@ def block_to_md(block, block_map=None):
                     payload = None
                 if isinstance(payload, dict) and isinstance(payload.get("data"), str):
                     return f"```mermaid\n{payload['data']}\n```"
-    return extract_block_text(block)
+    return extract_block_styled_text(block)
 
 
 def parse_inline_styles(text):
