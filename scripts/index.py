@@ -1,12 +1,19 @@
 #!/usr/bin/env python3
 
+import contextlib
 import sys
 import os
 import json
+import tempfile
 import time
 import re
 import urllib.request
 import urllib.error
+
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
 
 from fd_modules import doc_actions as da
 from fd_modules import doc_blocks as db
@@ -22,6 +29,12 @@ FEISHU_FILE_LOCAL = os.path.join(SCRIPT_DIR, "..", "assets", ".feishu.local")
 TOKEN_CACHE = os.path.join(SCRIPT_DIR, "..", "assets", ".token_cache")
 USER_TOKEN_CACHE = os.path.join(SCRIPT_DIR, "..", "assets", ".user_token_cache")
 API_BASE = "https://open.feishu.cn/open-apis"
+TRANSIENT_REFRESH_CODES = {429, 99991400, 20005}
+REAUTH_REFRESH_CODES = {20003, 20004, 20024, 20037, 20064, 20065, 99991663, 99991664, 99991668, 99991677}
+
+
+class TokenRefreshTransientError(RuntimeError):
+    """Temporary network/sandbox/server failure while refreshing token; preserve cache."""
 
 
 def usage():
@@ -126,87 +139,182 @@ def get_access_token(app_id, app_secret):
     return token
 
 
-# 获取 user_access_token（从缓存读取，过期自动用 refresh_token 刷新）
-def get_user_access_token(app_id, app_secret):
-    if not os.path.isfile(USER_TOKEN_CACHE):
-        return ""
+@contextlib.contextmanager
+def _token_cache_lock():
+    lock_path = f"{USER_TOKEN_CACHE}.lock"
+    lock_dir = os.path.dirname(os.path.abspath(lock_path))
+    if lock_dir:
+        os.makedirs(lock_dir, exist_ok=True)
+    lock_file = open(lock_path, "a+")
+    try:
+        if fcntl is not None:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            if fcntl is not None:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+        finally:
+            lock_file.close()
 
-    with open(USER_TOKEN_CACHE, "r") as f:
-        cache_text = f.read().strip()
+
+def _read_token_cache():
+    if not os.path.isfile(USER_TOKEN_CACHE):
+        return None
+    try:
+        with open(USER_TOKEN_CACHE, "r", encoding="utf-8") as f:
+            cache_text = f.read().strip()
+    except OSError as e:
+        raise TokenRefreshTransientError(f"读取 token 缓存失败（已保留现有登录态）: {e}") from e
     if not cache_text:
-        return ""
+        return {}
     try:
         cache = json.loads(cache_text)
     except json.JSONDecodeError:
         print("❌ token 缓存损坏，请重新登录", file=sys.stderr)
+        return {}
+    if not isinstance(cache, dict):
+        print("❌ token 缓存格式异常，请重新登录", file=sys.stderr)
+        return {}
+    return cache
+
+
+def _write_token_cache(cache):
+    cache_dir = os.path.dirname(os.path.abspath(USER_TOKEN_CACHE))
+    os.makedirs(cache_dir, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix=".user_token_cache.", dir=cache_dir)
+    try:
+        os.chmod(tmp_path, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(cache, f, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, USER_TOKEN_CACHE)
+    except Exception:
+        if os.path.exists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+        raise
+
+
+# 获取 user_access_token（从缓存读取，过期自动用 refresh_token 刷新）
+def get_user_access_token(app_id, app_secret):
+    cache = _read_token_cache()
+    if not cache:
         return ""
 
     access_token = cache.get("access_token", "")
-    refresh_token = cache.get("refresh_token", "")
     expires_at = cache.get("expires_at", 0)
 
     # token 未过期，直接返回（提前5分钟刷新）
     if access_token and time.time() < expires_at - 300:
         return access_token
 
-    # token 过期，用 refresh_token 刷新
-    if not refresh_token:
-        print("❌ refresh_token 为空，请重新运行 login.py", file=sys.stderr)
-        return ""
+    with _token_cache_lock():
+        # 持锁后二次检查，避免并发刷新时用旧 refresh_token 踩掉刚刷新的缓存
+        cache = _read_token_cache()
+        if not cache:
+            return ""
 
-    # 先获取 app_access_token
-    req0 = urllib.request.Request(
-        f"{API_BASE}/auth/v3/app_access_token/internal",
-        data=json.dumps({"app_id": app_id, "app_secret": app_secret}).encode("utf-8"),
-        method="POST",
-    )
-    req0.add_header("Content-Type", "application/json")
-    try:
-        with urllib.request.urlopen(req0) as resp0:
-            app_token = json.loads(resp0.read().decode("utf-8")).get("app_access_token", "")
-    except Exception:
-        print("❌ 获取 app_access_token 失败", file=sys.stderr)
-        return ""
+        access_token = cache.get("access_token", "")
+        refresh_token = cache.get("refresh_token", "")
+        expires_at = cache.get("expires_at", 0)
 
-    if not app_token:
-        return ""
+        if access_token and time.time() < expires_at - 300:
+            return access_token
 
-    # 刷新 user_access_token
-    req = urllib.request.Request(
-        f"{API_BASE}/authen/v1/oidc/refresh_access_token",
-        data=json.dumps({"grant_type": "refresh_token", "refresh_token": refresh_token}).encode("utf-8"),
-        method="POST",
-    )
-    req.add_header("Content-Type", "application/json")
-    req.add_header("Authorization", f"Bearer {app_token}")
+        if not refresh_token:
+            print("❌ refresh_token 为空，请重新运行 login.py", file=sys.stderr)
+            return ""
 
-    try:
-        with urllib.request.urlopen(req) as resp:
-            result = json.loads(resp.read().decode("utf-8"))
-    except urllib.error.HTTPError:
-        print("❌ 刷新 token 失败，请重新运行 login.py", file=sys.stderr)
-        return ""
+        # 先获取 app_access_token
+        req0 = urllib.request.Request(
+            f"{API_BASE}/auth/v3/app_access_token/internal",
+            data=json.dumps({"app_id": app_id, "app_secret": app_secret}).encode("utf-8"),
+            method="POST",
+        )
+        req0.add_header("Content-Type", "application/json")
+        try:
+            with urllib.request.urlopen(req0, timeout=15) as resp0:
+                app_result = json.loads(resp0.read().decode("utf-8"))
+        except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError) as e:
+            raise TokenRefreshTransientError(
+                f"刷新 token 时获取 app_access_token 失败（已保留现有登录态）: {e}"
+            ) from e
 
-    if result.get("code", -1) != 0:
-        print(f"❌ 刷新 token 失败: {result.get('msg', '')}，请重新运行 login.py", file=sys.stderr)
-        return ""
+        app_token = app_result.get("app_access_token", "")
+        if not app_token:
+            raise TokenRefreshTransientError("刷新 token 时未返回 app_access_token（已保留现有登录态）")
 
-    data = result.get("data", {})
-    new_access_token = data.get("access_token", "")
-    new_refresh_token = data.get("refresh_token", "")
-    new_expires_in = data.get("expires_in", 0)
+        # 刷新 user_access_token
+        req = urllib.request.Request(
+            f"{API_BASE}/authen/v1/oidc/refresh_access_token",
+            data=json.dumps({"grant_type": "refresh_token", "refresh_token": refresh_token}).encode("utf-8"),
+            method="POST",
+        )
+        req.add_header("Content-Type", "application/json")
+        req.add_header("Authorization", f"Bearer {app_token}")
 
-    if not new_access_token:
-        return ""
+        try:
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                result = json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as e:
+            error_body = ""
+            try:
+                error_body = e.read().decode("utf-8") if e.fp else ""
+                err_json = json.loads(error_body) if error_body else {}
+            except Exception:
+                err_json = {}
+            err_code = err_json.get("code") if isinstance(err_json, dict) else None
+            err_msg = err_json.get("msg", "") if isinstance(err_json, dict) else ""
+            if (
+                e.code >= 500
+                or e.code == 429
+                or err_code in TRANSIENT_REFRESH_CODES
+                or err_code is None
+                or err_code not in REAUTH_REFRESH_CODES
+            ):
+                detail = f"code={err_code}, msg={err_msg}" if err_code is not None else f"HTTP {e.code}"
+                raise TokenRefreshTransientError(
+                    f"刷新 token 遇到临时或网络异常（已保留现有登录态，{detail}），请确认网络连通后重试"
+                ) from e
+            print(f"❌ 刷新 token 失效 (code={err_code}): {err_msg}，请重新登录", file=sys.stderr)
+            return ""
+        except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError) as e:
+            raise TokenRefreshTransientError(
+                f"刷新 token 网络异常（已保留现有登录态）: {e}"
+            ) from e
 
-    # 更新缓存
-    cache["access_token"] = new_access_token
-    cache["refresh_token"] = new_refresh_token
-    cache["expires_at"] = int(time.time()) + new_expires_in
-    with open(USER_TOKEN_CACHE, "w") as f:
-        json.dump(cache, f, indent=2)
+        code = result.get("code", -1)
+        if code != 0:
+            msg = result.get("msg", "")
+            if code in REAUTH_REFRESH_CODES:
+                print(f"❌ 刷新 token 失效 (code={code}): {msg}，请重新登录", file=sys.stderr)
+                return ""
+            raise TokenRefreshTransientError(
+                f"刷新 token 失败（已保留现有登录态，code={code}, msg={msg}），请稍后重试"
+            )
 
-    return new_access_token
+        data = result.get("data", {})
+        new_access_token = data.get("access_token", "")
+        new_refresh_token = data.get("refresh_token", "")
+        new_expires_in = data.get("expires_in", 0)
+
+        if not new_access_token:
+            raise TokenRefreshTransientError("刷新 token 返回空 access_token（已保留现有登录态）")
+
+        now = int(time.time())
+        cache["access_token"] = new_access_token
+        if new_refresh_token:
+            cache["refresh_token"] = new_refresh_token
+        cache["expires_at"] = now + int(new_expires_in)
+        if data.get("refresh_expires_in"):
+            cache["refresh_expires_at"] = now + int(data["refresh_expires_in"])
+        _write_token_cache(cache)
+
+        return new_access_token
 
 
 # 解析飞书 URL
@@ -267,9 +375,7 @@ def check_resp(resp, action_name, auto_retry_login=False):
             import subprocess
             login_script = os.path.join(SCRIPT_DIR, "login.py")
             try:
-                # 先退出登录清除旧 token
-                subprocess.run(["python3", login_script, "logout"], check=False, capture_output=True)
-                # 启动登录流程（会打开浏览器）
+                # 启动登录流程（会打开浏览器；登录成功后自动覆盖缓存，不提前 logout 删旧缓存）
                 result = subprocess.run(["python3", login_script], check=True, capture_output=False)
                 if result.returncode == 0:
                     print("", file=sys.stderr)
@@ -690,14 +796,17 @@ def main():
             print("❌ 自动登录失败，请手动运行: python3 scripts/login.py", file=sys.stderr)
             sys.exit(1)
 
-    access_token = get_user_access_token(app_id, app_secret)
+    try:
+        access_token = get_user_access_token(app_id, app_secret)
+    except TokenRefreshTransientError as e:
+        print(f"❌ {e}", file=sys.stderr)
+        sys.exit(1)
     if not access_token:
-        print("🔑 Token 获取失败，自动启动登录流程...", file=sys.stderr)
+        print("🔑 Token 获取失败或已失效，自动启动登录流程...", file=sys.stderr)
         print("", file=sys.stderr)
         import subprocess
         login_script = os.path.join(SCRIPT_DIR, "login.py")
         try:
-            subprocess.run(["python3", login_script, "logout"], check=False, capture_output=True)
             result = subprocess.run(["python3", login_script], check=True, capture_output=False)
             if result.returncode == 0:
                 print("", file=sys.stderr)

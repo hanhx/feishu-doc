@@ -3,6 +3,7 @@
 import sys
 import os
 import json
+import tempfile
 import time
 import urllib.request
 import urllib.error
@@ -380,15 +381,33 @@ def main():
         print("❌ 未获取到 access_token", file=sys.stderr)
         sys.exit(1)
 
+    now = int(time.time())
     cache = {
         "access_token": access_token,
         "refresh_token": refresh_token,
-        "expires_at": int(time.time()) + expires_in,
+        "expires_at": now + int(expires_in),
         "app_id": app_id,
         "app_secret": app_secret,
     }
-    with open(USER_TOKEN_CACHE, "w") as f:
-        json.dump(cache, f, indent=2)
+    if data.get("refresh_expires_in"):
+        cache["refresh_expires_at"] = now + int(data["refresh_expires_in"])
+    cache_dir = os.path.dirname(os.path.abspath(USER_TOKEN_CACHE))
+    os.makedirs(cache_dir, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix=".user_token_cache.", dir=cache_dir)
+    try:
+        os.chmod(tmp_path, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(cache, f, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, USER_TOKEN_CACHE)
+    except Exception:
+        if os.path.exists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+        raise
 
     print("✅ 登录成功！")
     print(f"   access_token 有效期: {expires_in // 60} 分钟")
